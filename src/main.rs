@@ -38,7 +38,9 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Flashcard Maker")
             .with_inner_size([1280.0, 860.0])
-            .with_min_inner_size([800.0, 560.0]),
+            .with_min_inner_size([800.0, 560.0])
+            // 指定しないと eframe 標準 (egui) のアイコンになり、ほかの egui アプリと区別がつかない
+            .with_icon(app_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -102,4 +104,28 @@ fn export_pdf(input: &std::path::Path, output: &std::path::Path) -> anyhow::Resu
         output.display()
     );
     Ok(())
+}
+
+/// Dock・ウィンドウのアイコン (assets/icon.png は scripts/icon.swift で描いたもの)
+fn app_icon() -> egui::IconData {
+    let decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/icon.png")));
+    let mut reader = decoder.read_info().expect("アイコンの PNG");
+    let mut rgba = vec![0; reader.output_buffer_size().expect("アイコンの大きさ")];
+    let info = reader.next_frame(&mut rgba).expect("アイコンの PNG");
+    rgba.truncate(info.buffer_size());
+    egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn app_icon_is_rgba() {
+        let icon = super::app_icon();
+        assert_eq!((icon.width, icon.height), (1024, 1024));
+        assert_eq!(icon.rgba.len(), 1024 * 1024 * 4);
+    }
 }
