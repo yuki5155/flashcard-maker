@@ -17,7 +17,7 @@ Double-sided A4 flashcard maker with auto-sized layout, PDF export, guided manua
 
 ## 必要なもの
 
-- Rust 1.88 以降
+- Rust 1.92 以降
 - 日本語フォント: macOS はヒラギノ角ゴシック (OS に入っています)、Linux は Noto Sans CJK (`fonts-noto-cjk`) など。`FLASHCARD_FONT` / `FLASHCARD_FONT_BOLD` でフォントファイルを指定できます
 - 印刷: CUPS (`lp` / `lpstat`)。macOS には最初から入っています
 - Linux では GUI 用に `libxkbcommon-dev libwayland-dev libx11-dev libgtk-3-dev` が要ります
@@ -85,7 +85,7 @@ claude mcp add --transport http flashcard-maker http://127.0.0.1:47615/mcp
 }
 ```
 
-`category` (左上のラベル) と `note` (答えの下の補足) は省略できます。
+`category` (左上のラベル) と `note` (答えの下の補足) は省略できます。`"grid": {"cols": 3, "rows": 6}` を入れると並べ方を固定できます。
 
 画像を付けるときは `image` (表) / `answer_image` (裏) にパスを書きます。相対パスは JSON ファイルのある場所が基準です。
 
@@ -93,7 +93,7 @@ claude mcp add --transport http flashcard-maker http://127.0.0.1:47615/mcp
 { "category": "回路図記号", "question": "この記号の部品は？", "answer": "ヒューズ", "image": "images/fuse.svg" }
 ```
 
-macOS では、デスクトップや書類フォルダの画像を初めて読むときに、フォルダへのアクセスを許可するか聞かれます。「許可」を押してください。`"grid": {"cols": 3, "rows": 6}` を入れると並べ方を固定できます。
+macOS では、デスクトップや書類フォルダの画像を初めて読むときに、フォルダへのアクセスを許可するか聞かれます。「許可」を押してください。
 
 自動保存の場所: macOS は `~/Library/Application Support/flashcard-maker/deck.json`、Linux は `~/.local/share/flashcard-maker/deck.json` です (`FLASHCARD_DATA_DIR` で変えられます)。
 
