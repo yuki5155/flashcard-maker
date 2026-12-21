@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
 
 use crate::fonts::FontSet;
-use crate::layout::Grid;
+use crate::images::{self, ImageStore};
+use crate::layout::{Grid, Res};
 use crate::model::{Card, SharedDeck};
 use crate::pdf;
 
@@ -25,6 +26,7 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 pub struct Ctx {
     pub state: SharedDeck,
     pub fonts: Option<FontSet>,
+    pub images: Arc<ImageStore>,
     pub notify: Notify,
 }
 
@@ -166,7 +168,9 @@ fn tool_defs() -> Value {
         "question": {"type": "string", "description": "問題文 (表面)"},
         "answer": {"type": "string", "description": "答え (裏面に大きく出す。短く)"},
         "note": {"type": "string", "description": "答えの下に小さく出す補足 (任意)"},
-        "category": {"type": "string", "description": "表面左上のラベル。例: 宅建業法 (任意)"}
+        "category": {"type": "string", "description": "表面左上のラベル。例: 宅建業法 (任意)"},
+        "image": {"type": "string", "description": "表面 (問題) に出す画像の絶対パス。PNG / JPEG / SVG。回路図などは SVG がきれい。問題文の下に表示される (任意。空文字で削除)"},
+        "answer_image": {"type": "string", "description": "裏面 (答え) に出す画像の絶対パス。答えと補足の間に表示される (任意。空文字で削除)"}
     });
     json!([
         {
@@ -193,7 +197,8 @@ fn tool_defs() -> Value {
                 "properties": {
                     "number": {"type": "integer", "minimum": 1},
                     "question": card_props["question"], "answer": card_props["answer"],
-                    "note": card_props["note"], "category": card_props["category"]
+                    "note": card_props["note"], "category": card_props["category"],
+                    "image": card_props["image"], "answer_image": card_props["answer_image"]
                 },
                 "required": ["number"]
             }
@@ -239,6 +244,22 @@ fn tool_defs() -> Value {
 
 fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Value> {
     let str_arg = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    // 画像ファイルの確認はロックの前に済ませる。ファイルを開くのに時間がかかっても
+    // (macOS のフォルダへのアクセス許可の確認など)、その間に画面が固まらないように
+    match name {
+        "add_cards" => {
+            for c in args
+                .get("cards")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                check_image_args(c)?;
+            }
+        }
+        "update_card" => check_image_args(args)?,
+        _ => {}
+    }
     let mut guard = ctx.state.lock().expect("lock");
     let mut changed = true;
     let result = match name {
@@ -252,7 +273,8 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Value> {
                 .enumerate()
                 .map(|(i, c)| {
                     json!({"number": i + 1, "category": c.category, "question": c.question,
-                           "answer": c.answer, "note": c.note})
+                           "answer": c.answer, "note": c.note, "image": c.image,
+                           "answer_image": c.answer_image})
                 })
                 .collect();
             json!({
@@ -274,12 +296,15 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Value> {
                 if question.trim().is_empty() || answer.trim().is_empty() {
                     anyhow::bail!("question と answer は必須です");
                 }
-                new.push(Card {
+                let card = Card {
                     category: str_arg(c, "category").unwrap_or_default(),
                     question,
                     answer,
                     note: str_arg(c, "note").unwrap_or_default(),
-                });
+                    image: str_arg(c, "image").unwrap_or_default(),
+                    answer_image: str_arg(c, "answer_image").unwrap_or_default(),
+                };
+                new.push(card);
             }
             let first = guard.deck.cards.len() + 1;
             let added = new.len();
@@ -295,16 +320,20 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Value> {
                 .cards
                 .get_mut(n.wrapping_sub(1))
                 .ok_or_else(|| anyhow::anyhow!("{n} 番のカードはありません (1〜{len})"))?;
+            let mut edited = card.clone();
             for (key, field) in [
-                ("question", &mut card.question),
-                ("answer", &mut card.answer),
-                ("note", &mut card.note),
-                ("category", &mut card.category),
+                ("question", &mut edited.question),
+                ("answer", &mut edited.answer),
+                ("note", &mut edited.note),
+                ("category", &mut edited.category),
+                ("image", &mut edited.image),
+                ("answer_image", &mut edited.answer_image),
             ] {
                 if let Some(v) = str_arg(args, key) {
                     *field = v;
                 }
             }
+            *card = edited;
             json!({"updated": n})
         }
         "delete_cards" => {
@@ -362,7 +391,11 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Value> {
                 .ok_or_else(|| anyhow::anyhow!("日本語フォントがないため PDF を作れません"))?;
             let deck = guard.deck.clone();
             drop(guard);
-            let bytes = pdf::render(&deck, &pdf::all_sheets(&deck), fonts, false)?;
+            let res = Res {
+                fonts,
+                images: &ctx.images,
+            };
+            let bytes = pdf::render(&deck, &pdf::all_sheets(&deck), &res, false)?;
             std::fs::write(&path, bytes)?;
             return Ok(json!({"path": path, "pages": pdf::all_sheets(&deck).len()}));
         }
@@ -374,6 +407,25 @@ fn call_tool(ctx: &Ctx, name: &str, args: &Value) -> anyhow::Result<Value> {
         (ctx.notify)();
     }
     Ok(result)
+}
+
+/// 画像は絶対パスで、読める PNG / JPEG / SVG であること (空文字は「画像なし」)
+fn check_image_args(args: &Value) -> anyhow::Result<()> {
+    for key in ["image", "answer_image"] {
+        let Some(p) = args
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+        else {
+            continue;
+        };
+        let path = std::path::Path::new(p);
+        if !path.is_absolute() {
+            anyhow::bail!("{key} は絶対パスにしてください: {p}");
+        }
+        images::check(path).map_err(|e| anyhow::anyhow!("{key} を読めません: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -389,6 +441,7 @@ mod tests {
         let ctx = Ctx {
             state: shared(deck),
             fonts: None,
+            images: Arc::new(ImageStore::default()),
             notify: Arc::new(move || {
                 c.fetch_add(1, Ordering::SeqCst);
             }),
@@ -489,6 +542,43 @@ mod tests {
         assert_eq!(deck.cards[0].category, "法令");
         assert_eq!(count.load(Ordering::SeqCst), 3);
         assert_eq!(c.state.lock().unwrap().rev, 3);
+    }
+
+    #[test]
+    fn cards_can_have_images() {
+        let dir = std::env::temp_dir().join(format!("flashcard-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = dir.join("r.svg");
+        std::fs::write(
+            &svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="5"/>"#,
+        )
+        .unwrap();
+        let svg = svg.display().to_string();
+        let (c, _) = ctx(Deck::default());
+        let r = call(
+            &c,
+            "add_cards",
+            json!({"cards": [{"question": "この記号は？", "answer": "抵抗", "image": svg}]}),
+        );
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            text(&call(&c, "get_deck", json!({})))["cards"][0]["image"],
+            svg
+        );
+        // 相対パス・存在しないファイル・対応していない形式は断る
+        for bad in ["r.svg", "/nonexistent/r.svg", "/etc/hosts"] {
+            let r = call(&c, "update_card", json!({"number": 1, "answer_image": bad}));
+            assert_eq!(r["isError"], true, "{bad}");
+        }
+        assert_eq!(
+            c.state.lock().unwrap().deck.cards[0].answer_image,
+            "",
+            "失敗した編集は反映しない"
+        );
+        // 空文字で画像を外せる
+        call(&c, "update_card", json!({"number": 1, "image": ""}));
+        assert_eq!(c.state.lock().unwrap().deck.cards[0].image, "");
     }
 
     #[test]

@@ -1,11 +1,15 @@
 //! 画面。左: カードの一覧と編集、中央: A4 のプレビュー、下: MCP サーバーの状態。
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use egui::{Color32, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 
 use crate::fonts::FontSet;
-use crate::layout::{self, Grid, MAX_COLS, MAX_ROWS, Op, PAGE_H, PAGE_W, Side};
+use crate::images::{self, ImageStore};
+use crate::layout::{self, Grid, MAX_COLS, MAX_ROWS, Op, PAGE_H, PAGE_W, Res, Side};
 use crate::model::{Card, SharedDeck};
 use crate::{pdf, print, store};
 
@@ -15,6 +19,9 @@ pub struct App {
     state: SharedDeck,
     fonts: Option<FontSet>,
     font_error: Option<String>,
+    images: Arc<ImageStore>,
+    /// プレビュー用の画像 (ファイルの更新時刻が変わったら作り直す)
+    textures: HashMap<PathBuf, (Option<SystemTime>, egui::TextureHandle)>,
     mcp: Result<String, String>,
     selected: Option<usize>,
     page: usize,
@@ -41,6 +48,7 @@ impl App {
     pub fn new(
         state: SharedDeck,
         fonts: Result<FontSet, String>,
+        images: Arc<ImageStore>,
         mcp: Result<String, String>,
     ) -> Self {
         let (fonts, font_error) = match fonts {
@@ -53,6 +61,8 @@ impl App {
             state,
             fonts,
             font_error,
+            images,
+            textures: HashMap::new(),
             mcp,
             selected,
             page: 0,
@@ -231,7 +241,12 @@ impl App {
                     } else {
                         q
                     };
-                    let text = format!("{:>3}. {q}", i + 1);
+                    // 「この記号は？」のように問題文が同じカードを見分けられるよう、画像の名前も出す
+                    let image = Path::new(&c.image)
+                        .file_stem()
+                        .map(|n| format!("  🖼 {}", n.to_string_lossy()))
+                        .unwrap_or_default();
+                    let text = format!("{:>3}. {q}{image}", i + 1);
                     if ui
                         .selectable_label(self.selected == Some(i), text)
                         .clicked()
@@ -269,6 +284,9 @@ impl App {
                             .desired_rows(2)
                             .desired_width(width),
                     );
+                    ui.add_space(4.0);
+                    image_picker(ui, "画像 (表・問題文の下)", &mut card.image);
+                    image_picker(ui, "画像 (裏・答えの下)", &mut card.answer_image);
                 });
         } else {
             ui.label(RichText::new("カードを選ぶとここで編集できます").weak());
@@ -332,9 +350,14 @@ impl App {
         };
         let key = (rev, self.page, self.side);
         if self.preview_cache.as_ref().map(|c| c.0) != Some(key) {
-            self.preview_cache = Some((key, layout::sheet_ops(&deck, self.page, self.side, fonts)));
+            let res = Res {
+                fonts,
+                images: &self.images,
+            };
+            self.preview_cache = Some((key, layout::sheet_ops(&deck, self.page, self.side, &res)));
         }
-        let ops = &self.preview_cache.as_ref().expect("直前に入れた").1;
+        let ops = self.preview_cache.as_ref().expect("直前に入れた").1.clone();
+        let ops = &ops;
 
         let avail = ui.available_rect_before_wrap().shrink(12.0);
         let scale = (avail.width() / PAGE_W)
@@ -379,6 +402,16 @@ impl App {
                         1.0,
                         Color32::from_gray(*gray),
                     );
+                }
+                Op::Image { x, y, w, h, path } => {
+                    if let Some(tex) = self.texture(ui.ctx(), path) {
+                        painter.image(
+                            tex,
+                            Rect::from_min_size(to(*x, *y), Vec2::new(*w, *h) * scale),
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
                 }
                 Op::CutLine { x1, y1, x2, y2 } => {
                     painter.extend(egui::Shape::dashed_line(
@@ -472,7 +505,8 @@ impl App {
             return;
         };
         match store::read_json(&path) {
-            Ok(deck) => {
+            Ok(mut deck) => {
+                deck.resolve_images(&path);
                 let mut s = self.state.lock().expect("lock");
                 s.deck = deck;
                 s.rev += 1;
@@ -511,7 +545,11 @@ impl App {
             return;
         };
         let sheets = pdf::all_sheets(&deck);
-        self.status = match pdf::render(&deck, &sheets, fonts, false)
+        let res = Res {
+            fonts,
+            images: &self.images,
+        };
+        self.status = match pdf::render(&deck, &sheets, &res, false)
             .and_then(|b| Ok(std::fs::write(&path, b)?))
         {
             Ok(()) => format!(
@@ -633,7 +671,11 @@ impl App {
         let Some(flow) = &mut self.print else { return };
         let sheet = flow.sheets[flow.pos];
         let path = std::env::temp_dir().join(format!("flashcard-maker-print-{}.pdf", flow.pos));
-        let result = pdf::render(&deck, &[sheet], fonts, flow.rotate_back)
+        let res = Res {
+            fonts,
+            images: &self.images,
+        };
+        let result = pdf::render(&deck, &[sheet], &res, flow.rotate_back)
             .and_then(|b| Ok(std::fs::write(&path, b)?))
             .and_then(|()| print::print_pdf(&flow.printer, &path, flow.mono));
         match result {
@@ -643,6 +685,26 @@ impl App {
             }
             Err(e) => flow.message = format!("印刷できませんでした: {e}"),
         }
+    }
+
+    /// プレビュー用のテクスチャ。読めない画像は None
+    fn texture(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureId> {
+        let img = self.images.get(path)?;
+        if let Some((modified, tex)) = self.textures.get(path)
+            && *modified == img.modified
+        {
+            return Some(tex.id());
+        }
+        let pixels = images::rasterize(&img, 1024)?;
+        let tex = ctx.load_texture(
+            path.display().to_string(),
+            pixels,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = tex.id();
+        self.textures
+            .insert(path.to_path_buf(), (img.modified, tex));
+        Some(id)
     }
 
     fn autosave(&mut self) {
@@ -694,6 +756,40 @@ impl eframe::App for App {
         self.print_window(&ctx);
         self.autosave();
     }
+}
+
+/// 画像の選択欄: ファイル名・「選ぶ…」・「外す」
+fn image_picker(ui: &mut egui::Ui, label: &str, path: &mut String) {
+    ui.label(RichText::new(label).small().weak());
+    ui.horizontal(|ui| {
+        if ui.button("選ぶ…").clicked()
+            && let Some(p) = rfd::FileDialog::new()
+                .add_filter("画像 (PNG / JPEG / SVG)", images::EXTENSIONS)
+                .pick_file()
+        {
+            *path = p.display().to_string();
+        }
+        if path.is_empty() {
+            ui.label(RichText::new("なし").weak());
+        } else {
+            if ui.button("外す").clicked() {
+                path.clear();
+                return;
+            }
+            let name = Path::new(path.as_str())
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            let exists = Path::new(path.as_str()).exists();
+            let text = RichText::new(name);
+            ui.label(if exists {
+                text
+            } else {
+                text.color(Color32::RED)
+            })
+            .on_hover_text(path.as_str());
+        }
+    });
 }
 
 /// 並べ方の選択肢 (横長になるもの、枚数の少ない順)

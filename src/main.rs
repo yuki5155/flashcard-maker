@@ -1,5 +1,6 @@
 mod app;
 mod fonts;
+mod images;
 mod layout;
 mod mcp;
 mod model;
@@ -33,6 +34,7 @@ fn main() -> eframe::Result {
     });
     let state = model::shared(deck);
     let fonts = FontSet::load().map_err(|e| e.to_string());
+    let images = Arc::new(images::ImageStore::default());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -58,10 +60,11 @@ fn main() -> eframe::Result {
             let mcp = mcp::start(mcp::Ctx {
                 state: state.clone(),
                 fonts: fonts.as_ref().ok().cloned(),
+                images: images.clone(),
                 notify: Arc::new(move || ctx.request_repaint()),
             })
             .map_err(|e| e.to_string());
-            Ok(Box::new(app::App::new(state, fonts, mcp)))
+            Ok(Box::new(app::App::new(state, fonts, images, mcp)))
         }),
     )
 }
@@ -90,10 +93,16 @@ fn setup_fonts(ctx: &egui::Context, f: &FontSet) {
 }
 
 fn export_pdf(input: &std::path::Path, output: &std::path::Path) -> anyhow::Result<()> {
-    let deck = store::read_json(input)?;
+    let mut deck = store::read_json(input)?;
+    deck.resolve_images(input);
     let fonts = FontSet::load()?;
+    let images = images::ImageStore::default();
+    let res = layout::Res {
+        fonts: &fonts,
+        images: &images,
+    };
     let sheets = pdf::all_sheets(&deck);
-    std::fs::write(output, pdf::render(&deck, &sheets, &fonts, false)?)?;
+    std::fs::write(output, pdf::render(&deck, &sheets, &res, false)?)?;
     let g = deck.effective_grid();
     println!(
         "{} 問 → {}列×{}行, {} ページ: {}",

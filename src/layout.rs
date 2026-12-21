@@ -4,7 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::path::{Path, PathBuf};
+
 use crate::fonts::FontSet;
+use crate::images::ImageStore;
 use crate::model::{Card, Deck};
 
 pub const PAGE_W: f32 = 595.2756;
@@ -112,6 +115,20 @@ pub enum Op {
     },
     /// 裁断用の点線
     CutLine { x1: f32, y1: f32, x2: f32, y2: f32 },
+    /// 画像 (縦横比を保って収めた位置と大きさ)
+    Image {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        path: PathBuf,
+    },
+}
+
+/// レイアウトに使うフォントと画像
+pub struct Res<'a> {
+    pub fonts: &'a FontSet,
+    pub images: &'a ImageStore,
 }
 
 impl Op {
@@ -123,7 +140,7 @@ impl Op {
 
 /// 1 ページ分 (表 or 裏) の描画命令。
 /// 裏は長辺とじの両面印刷に合わせて列を左右反転する (表の真裏に同じカードの答えが来る)。
-pub fn sheet_ops(deck: &Deck, page: usize, side: Side, fonts: &FontSet) -> Vec<Op> {
+pub fn sheet_ops(deck: &Deck, page: usize, side: Side, res: &Res) -> Vec<Op> {
     let grid = deck.effective_grid();
     let (w, h) = grid.card_size();
     let mut ops = Vec::new();
@@ -140,7 +157,7 @@ pub fn sheet_ops(deck: &Deck, page: usize, side: Side, fonts: &FontSet) -> Vec<O
         let row = slot / grid.cols;
         let x = col as f32 * w;
         let y = row as f32 * h;
-        card_ops(card, index + 1, (x, y, w, h), side, fonts, &mut ops);
+        card_ops(card, index + 1, (x, y, w, h), side, res, &mut ops);
     }
     // 外周はプリンターの余白で欠けるので、内側の線だけ引く
     for c in 1..grid.cols {
@@ -169,9 +186,10 @@ fn card_ops(
     number: usize,
     (x, y, w, h): (f32, f32, f32, f32),
     side: Side,
-    fonts: &FontSet,
+    res: &Res,
     ops: &mut Vec<Op>,
 ) {
+    let fonts = res.fonts;
     let pad = (w.min(h) * 0.1).clamp(12.0, 28.0);
     let head = (h * 0.075).clamp(5.5, 9.0);
     // 外側のカードはプリンターの余白 (約 3mm) にかからないよう、端から 3.5mm 以上あける
@@ -214,6 +232,23 @@ fn card_ops(
     let cw = w - pad * 2.0;
     let top = head_top + tag_h + head * 0.6;
     let ch = y + h - pad * 0.7 - top;
+
+    let image = match side {
+        Side::Front => card.image.trim(),
+        Side::Back => card.answer_image.trim(),
+    };
+    if !image.is_empty() {
+        card_with_image(
+            card,
+            side,
+            Path::new(image),
+            (left, top, cw, ch),
+            h,
+            res,
+            ops,
+        );
+        return;
+    }
 
     match side {
         Side::Front => {
@@ -262,6 +297,128 @@ fn card_ops(
             if let Some(b) = note_block {
                 b.push(ops, fonts, left, cw, y0 + answer_h + gap, true, 0x44);
             }
+        }
+    }
+}
+
+/// 画像付きのカード。上から 文字 → 画像 (裏は 答え → 画像 → 補足) の順に積み、残りを画像に使う
+fn card_with_image(
+    card: &Card,
+    side: Side,
+    image: &Path,
+    (left, top, cw, ch): (f32, f32, f32, f32),
+    h: f32,
+    res: &Res,
+    ops: &mut Vec<Op>,
+) {
+    let fonts = res.fonts;
+    match side {
+        Side::Front => {
+            let question = card.question.trim();
+            let block = (!question.is_empty()).then(|| {
+                fit(
+                    fonts,
+                    question,
+                    true,
+                    cw,
+                    ch * 0.38,
+                    (h * 0.1).clamp(6.0, 15.0),
+                    5.0,
+                    false,
+                )
+            });
+            let text_h = block.as_ref().map_or(0.0, |b| b.height());
+            let gap = block.as_ref().map_or(0.0, |b| b.size * 0.4);
+            if let Some(b) = block {
+                b.push(ops, fonts, left, cw, top, false, 0x11);
+            }
+            image_ops(
+                res,
+                image,
+                (left, top + text_h + gap, cw, ch - text_h - gap),
+                ops,
+            );
+        }
+        Side::Back => {
+            let answer = card.answer.trim();
+            let answer_block = (!answer.is_empty()).then(|| {
+                fit(
+                    fonts,
+                    answer,
+                    true,
+                    cw,
+                    ch * 0.3,
+                    (h * 0.14).clamp(7.0, 20.0),
+                    5.0,
+                    true,
+                )
+            });
+            let note = card.note.trim();
+            let note_block = (!note.is_empty()).then(|| {
+                fit(
+                    fonts,
+                    note,
+                    false,
+                    cw,
+                    ch * 0.22,
+                    (h * 0.07).clamp(5.0, 10.0),
+                    4.5,
+                    false,
+                )
+            });
+            let answer_h = answer_block.as_ref().map_or(0.0, |b| b.height());
+            let note_h = note_block.as_ref().map_or(0.0, |b| b.height());
+            let gap1 = answer_block.as_ref().map_or(0.0, |b| b.size * 0.4);
+            let gap2 = note_block.as_ref().map_or(0.0, |b| b.size * 0.5);
+            if let Some(b) = answer_block {
+                b.push(ops, fonts, left, cw, top, true, 0x00);
+            }
+            let img_top = top + answer_h + gap1;
+            let img_h = ch - answer_h - gap1 - note_h - gap2;
+            image_ops(res, image, (left, img_top, cw, img_h), ops);
+            if let Some(b) = note_block {
+                b.push(ops, fonts, left, cw, top + ch - note_h, true, 0x44);
+            }
+        }
+    }
+}
+
+/// 枠 (ax, ay, aw, ah) の中央に、縦横比を保って画像を置く。読めなければ灰色の枠と注意書き
+fn image_ops(res: &Res, path: &Path, (ax, ay, aw, ah): (f32, f32, f32, f32), ops: &mut Vec<Op>) {
+    if aw < 4.0 || ah < 4.0 {
+        return;
+    }
+    match res.images.get(path) {
+        Some(img) => {
+            let scale = (aw / img.width).min(ah / img.height);
+            let (w, h) = (img.width * scale, img.height * scale);
+            ops.push(Op::Image {
+                x: ax + (aw - w) / 2.0,
+                y: ay + (ah - h) / 2.0,
+                w,
+                h,
+                path: path.to_path_buf(),
+            });
+        }
+        None => {
+            ops.push(Op::Rect {
+                x: ax,
+                y: ay,
+                w: aw,
+                h: ah,
+                gray: 0xEE,
+            });
+            let size = (ah * 0.15).clamp(4.5, 8.0);
+            let text = "画像が見つかりません";
+            let tw = res.fonts.width(text, false, size);
+            ops.push(Op::Text {
+                x: ax + (aw - tw).max(0.0) / 2.0,
+                y: ay + (ah - size * LINE_HEIGHT) / 2.0,
+                size,
+                bold: false,
+                gray: 0x66,
+                text: text.into(),
+            });
         }
     }
 }
@@ -493,6 +650,51 @@ mod tests {
         FontSet::load().ok()
     }
 
+    fn res(fonts: &FontSet) -> Res<'_> {
+        static IMAGES: std::sync::OnceLock<ImageStore> = std::sync::OnceLock::new();
+        Res {
+            fonts,
+            images: IMAGES.get_or_init(ImageStore::default),
+        }
+    }
+
+    #[test]
+    fn image_keeps_aspect_ratio_inside_card() {
+        let Some(f) = fonts() else { return };
+        let dir = std::env::temp_dir().join(format!("flashcard-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = dir.join("wide.svg");
+        std::fs::write(
+            &svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100"/>"#,
+        )
+        .unwrap();
+        let mut deck = Deck::sample();
+        deck.cards[0].image = svg.display().to_string();
+        deck.cards[1].image = "/nonexistent/missing.svg".into();
+        let ops = sheet_ops(&deck, 0, Side::Front, &res(&f));
+        let (cw, ch) = deck.effective_grid().card_size();
+        let img = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Image { x, y, w, h, .. } => Some((*x, *y, *w, *h)),
+                _ => None,
+            })
+            .expect("画像の命令がある");
+        assert!((img.2 / img.3 - 4.0).abs() < 0.01, "縦横比 4:1 のまま");
+        assert!(img.0 >= 0.0 && img.0 + img.2 <= cw && img.1 + img.3 <= ch);
+        // 見つからない画像は注意書きになる
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, Op::Text { text, .. } if text == "画像が見つかりません"))
+        );
+        // 問題文も画像の上に残っている
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, Op::Text { y, .. } if *y < img.1))
+        );
+    }
+
     #[test]
     fn wrap_respects_width_and_kinsoku() {
         let Some(f) = fonts() else { return };
@@ -537,7 +739,7 @@ mod tests {
         let Some(f) = fonts() else { return };
         let deck = Deck::sample();
         let first_x = |side| {
-            sheet_ops(&deck, 0, side, &f)
+            sheet_ops(&deck, 0, side, &res(&f))
                 .into_iter()
                 .find_map(|op| match op {
                     Op::Text { x, text, .. } if text == "Q1" || text == "A1" => Some(x),
@@ -557,7 +759,7 @@ mod tests {
         deck.cards[0].question = "とても長い問題文".repeat(40);
         deck.grid = Grid::new(4, 8);
         let (_, h) = deck.effective_grid().card_size();
-        for op in sheet_ops(&deck, 0, Side::Front, &f) {
+        for op in sheet_ops(&deck, 0, Side::Front, &res(&f)) {
             if let Op::Text { y, size, .. } = op {
                 assert!(y + size <= PAGE_H);
                 // 1 枚目のカードの文字は 1 行目のカードの中に収まる
