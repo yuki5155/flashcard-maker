@@ -656,6 +656,38 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(RichText::new(&flow.message).weak());
                 }
+
+                // 紙詰まりの誤検知などで刷れなかった面を、もう一度刷れるようにする
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("刷り直す (紙詰まりのときなど)")
+                    .default_open(flow.pos >= flow.sheets.len())
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("刷り直したい面を選ぶと、そこから続けられます。")
+                                .small()
+                                .weak(),
+                        );
+                        let mut jump = None;
+                        for (i, &(sheet, side)) in flow.sheets.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let mark = match i.cmp(&flow.pos) {
+                                    std::cmp::Ordering::Less => "✔",
+                                    std::cmp::Ordering::Equal => "▶",
+                                    std::cmp::Ordering::Greater => "  ",
+                                };
+                                ui.label(format!("{mark} {}", step_label(sheet, side)));
+                                if i != flow.pos && ui.small_button("ここから刷る").clicked()
+                                {
+                                    jump = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(i) = jump {
+                            flow.pos = i;
+                            let (sheet, side) = flow.sheets[i];
+                            flow.message = format!("{}から刷り直します", step_label(sheet, side));
+                        }
+                    });
             });
         if do_print {
             self.print_current();
@@ -726,6 +758,8 @@ impl App {
             return;
         };
         *frame += 1;
+        // FLASHCARD_SCREENSHOT_PRINT を付けると、印刷の画面を開いた状態で撮る
+        let open_print = *frame == 2 && std::env::var_os("FLASHCARD_SCREENSHOT_PRINT").is_some();
         if *frame == 10 {
             crate::shot::request(ctx, path.clone());
         }
@@ -735,6 +769,13 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         ctx.request_repaint();
+        if open_print {
+            self.open_print();
+            if let Some(flow) = &mut self.print {
+                // 表を刷り終えたところ (次は裏) を再現する
+                flow.pos = 1;
+            }
+        }
     }
 }
 
@@ -792,6 +833,15 @@ fn image_picker(ui: &mut egui::Ui, label: &str, path: &mut String) {
     });
 }
 
+/// 印刷の手順の名前 (例: 「1 枚目の裏 (答え)」)
+fn step_label(sheet: usize, side: Side) -> String {
+    let side = match side {
+        Side::Front => "表 (問題)",
+        Side::Back => "裏 (答え)",
+    };
+    format!("{} 枚目の{side}", sheet + 1)
+}
+
 /// 並べ方の選択肢 (横長になるもの、枚数の少ない順)
 fn choices() -> Vec<Grid> {
     let mut v: Vec<Grid> = (1..=MAX_COLS)
@@ -825,6 +875,12 @@ mod tests {
             assert!(c.contains(&g.unwrap()));
         }
         assert!(c.windows(2).all(|w| w[0].per_page() <= w[1].per_page()));
+    }
+
+    #[test]
+    fn step_labels() {
+        assert_eq!(step_label(0, Side::Back), "1 枚目の裏 (答え)");
+        assert_eq!(step_label(1, Side::Front), "2 枚目の表 (問題)");
     }
 
     #[test]
